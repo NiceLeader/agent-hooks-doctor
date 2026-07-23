@@ -1,0 +1,95 @@
+# agent-hooks-doctor test suite. Run: powershell -File test\test.ps1
+# Builds fixture plugin trees, runs the real CLI against them, asserts on the
+# JSON it produces and on the launcher's actual stdio contract.
+$ErrorActionPreference = 'Stop'
+$HERE = Split-Path -Parent $PSScriptRoot
+$CLI = Join-Path $HERE 'bin\hooks-doctor.ps1'
+
+$script:pass = 0; $script:fail = 0; $script:failures = @()
+function Ok([string]$name, [bool]$cond, [string]$msg = '') {
+  if ($cond) { $script:pass++ }
+  else { $script:fail++; $script:failures += ($name + $(if ($msg) { " - $msg" } else { '' })) }
+}
+
+$fixture = Join-Path $env:TEMP ("ahd-test-" + [guid]::NewGuid().ToString('N'))
+$plugRoot = Join-Path $fixture 'cache\vendor\plugin\1.0.0\hooks'
+New-Item -ItemType Directory -Force -Path $plugRoot | Out-Null
+
+# Fixture 1: the "shell": "bash" format (claude-mem 13.11.0 class)
+$hooksJson = @'
+{
+  "hooks": {
+    "PostToolUse": [
+      { "matcher": "*", "hooks": [
+        { "type": "command", "command": "echo hook-ran-ok", "shell": "bash", "timeout": 10, "async": true }
+      ] }
+    ],
+    "SessionStart": [
+      { "hooks": [
+        { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/x.js\"", "timeout": 10 }
+      ] }
+    ]
+  }
+}
+'@
+Set-Content (Join-Path $plugRoot 'hooks.json') $hooksJson -Encoding utf8
+
+# --- doctor detects ----------------------------------------------------------
+$out = & powershell -NoProfile -File $CLI doctor -Root $fixture 2>&1 | Out-String
+Ok 'doctor detects shell-bash-key' ($out -match 'shell-bash-key')
+Ok 'doctor exits nonzero on findings' ($LASTEXITCODE -eq 1)
+Ok 'doctor does not flag the healthy node hook' (-not ($out -match 'x\.js'))
+
+# --- fix wraps ---------------------------------------------------------------
+$out = & powershell -NoProfile -File $CLI fix -Root $fixture 2>&1 | Out-String
+Ok 'fix reports the wrap' ($out -match 'fixed:')
+$j = Get-Content -Raw (Join-Path $plugRoot 'hooks.json') | ConvertFrom-Json
+$h = @($j.hooks.PostToolUse)[0].hooks[0]
+Ok 'wrapped command points at the launcher' ($h.command -match 'hook-launcher\.exe')
+Ok 'args carry -CommandBase64' (@($h.args)[0] -eq '-CommandBase64')
+Ok 'shell key removed' (-not $h.PSObject.Properties['shell'])
+Ok 'async and timeout preserved' ($h.async -eq $true -and $h.timeout -eq 10)
+$decoded = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(@($h.args)[1]))
+Ok 'base64 decodes to the original script' ($decoded -eq 'echo hook-ran-ok')
+$healthy = @($j.hooks.SessionStart)[0].hooks[0]
+Ok 'healthy hook untouched' ($healthy.command -match 'x\.js')
+Ok 'prebak backup created' (Test-Path (Join-Path $plugRoot 'hooks.json.prebak'))
+
+# --- idempotence -------------------------------------------------------------
+$before = (Get-FileHash (Join-Path $plugRoot 'hooks.json')).Hash
+& powershell -NoProfile -File $CLI fix -Root $fixture 2>&1 | Out-Null
+$after = (Get-FileHash (Join-Path $plugRoot 'hooks.json')).Hash
+Ok 'fix is idempotent' ($before -eq $after)
+
+# --- doctor now clean --------------------------------------------------------
+$out = & powershell -NoProfile -File $CLI doctor -Root $fixture 2>&1 | Out-String
+Ok 'doctor reports clean after fix' ($out -match 'clean')
+
+# --- launcher contract (needs git-bash; skipped when absent) -----------------
+$bash = @("$env:ProgramFiles\Git\bin\bash.exe", "${env:ProgramFiles(x86)}\Git\bin\bash.exe") |
+  Where-Object { Test-Path $_ } | Select-Object -First 1
+$launcher = Join-Path $env:USERPROFILE '.agent-hooks-doctor\hook-launcher.exe'
+if ($bash -and (Test-Path $launcher)) {
+  $b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes('cat; echo TAIL'))
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $launcher
+  $psi.Arguments = "-CommandBase64 $b64"
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardInput = $true
+  $psi.RedirectStandardOutput = $true
+  $p = [System.Diagnostics.Process]::Start($psi)
+  $p.StandardInput.Write('{"ping":1}')
+  $p.StandardInput.Close()
+  $stdout = $p.StandardOutput.ReadToEnd()
+  $p.WaitForExit()
+  Ok 'launcher pipes stdin through and appends script output' `
+    (($stdout -match '"ping":1') -and ($stdout -match 'TAIL') -and $p.ExitCode -eq 0) $stdout
+} else {
+  Write-Host 'skip: launcher stdio test (git-bash or built launcher missing)'
+}
+
+# --- verdict -----------------------------------------------------------------
+try { Remove-Item $fixture -Recurse -Force } catch {}
+Write-Host "`n$($script:pass) passed, $($script:fail) failed"
+if ($script:fail) { $script:failures | ForEach-Object { Write-Host "  X $_" }; exit 1 }
+exit 0
