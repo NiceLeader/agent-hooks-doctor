@@ -65,6 +65,29 @@ Ok 'fix is idempotent' ($before -eq $after)
 $out = & powershell -NoProfile -File $CLI doctor -Root $fixture 2>&1 | Out-String
 Ok 'doctor reports clean after fix' ($out -match 'clean')
 
+# --- superpowers class: -l hidden inside a referenced .cmd wrapper -----------
+$spRoot = Join-Path $fixture 'sp\plugin\hooks'
+New-Item -ItemType Directory -Force -Path $spRoot | Out-Null
+Set-Content (Join-Path $spRoot 'run-hook.cmd') "@echo off`r`n`"C:\Program Files\Git\bin\bash.exe`" -l `"%~dp0run-hook.sh`" %*" -Encoding ascii
+Set-Content (Join-Path $spRoot 'hooks.json') '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"cmd.exe /d /c call \"${CLAUDE_PLUGIN_ROOT}/hooks/run-hook.cmd\" x","timeout":10}]}]}}' -Encoding utf8
+$out = & powershell -NoProfile -File $CLI doctor -Root $fixture 2>&1 | Out-String
+Ok 'doctor detects -l inside referenced wrapper (superpowers class)' ($out -match 'wrapper-bash-login')
+$out = & powershell -NoProfile -File $CLI fix -Root $fixture 2>&1 | Out-String
+Ok 'fix removes the -l flag from the wrapper' `
+  ((Get-Content -Raw (Join-Path $spRoot 'run-hook.cmd')) -notmatch '\s-l\s')
+Ok 'wrapper backed up as prebak' (Test-Path (Join-Path $spRoot 'run-hook.cmd.prebak'))
+Ok 'wrapper hooks.json untouched (no needless rewrite)' `
+  (-not (Test-Path (Join-Path $spRoot 'hooks.json.prebak')))
+$out = & powershell -NoProfile -File $CLI doctor -Root $fixture 2>&1 | Out-String
+Ok 'doctor clean after wrapper fix' ($out -match 'clean')
+
+# --- settings.json-level hooks are scanned too -------------------------------
+$setRoot = Join-Path $fixture 'homeclaude'
+New-Item -ItemType Directory -Force -Path $setRoot | Out-Null
+Set-Content (Join-Path $setRoot 'settings.json') '{"model":"x","hooks":{"Stop":[{"hooks":[{"type":"command","command":"run it","shell":"bash","timeout":5}]}]}}' -Encoding utf8
+$out = & powershell -NoProfile -File $CLI doctor -Root $setRoot 2>&1 | Out-String
+Ok 'settings.json hooks are scanned' ($out -match 'shell-bash-key')
+
 # --- launcher contract (needs git-bash; skipped when absent) -----------------
 $bash = @("$env:ProgramFiles\Git\bin\bash.exe", "${env:ProgramFiles(x86)}\Git\bin\bash.exe") |
   Where-Object { Test-Path $_ } | Select-Object -First 1

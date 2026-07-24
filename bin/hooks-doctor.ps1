@@ -46,12 +46,32 @@ function Get-ScanRoots {
   ) | Where-Object { Test-Path $_ }
 }
 
-# Find every hooks config under the roots.
+# Find every hooks config under the roots. settings.json carries user-level
+# hooks in the same schema, so it is scanned too (review finding: the scan
+# roots comment promised it, the Include filter silently skipped it).
 function Get-HookFiles {
   foreach ($r in Get-ScanRoots) {
     Get-ChildItem $r -Recurse -Include 'hooks.json', 'codex-hooks.json' -File -ErrorAction SilentlyContinue |
       Where-Object { $_.FullName -notmatch 'node_modules' }
+    foreach ($s in 'settings.json', 'settings.local.json') {
+      $p = Join-Path $r $s
+      if (Test-Path $p) { Get-Item $p }
+    }
   }
+}
+
+# Resolve a .cmd/.bat wrapper referenced by a hook command to a real path,
+# expanding ${CLAUDE_PLUGIN_ROOT} relative to the hooks.json location.
+function Resolve-WrapperPath([string]$cmd, [string]$hookFileDir) {
+  if ($cmd -notmatch '"?([^"\s]+\.(cmd|bat))"?') { return $null }
+  $raw = $Matches[1]
+  $pluginRoot = Split-Path -Parent $hookFileDir  # hooks.json lives in <root>/hooks/
+  $raw = $raw -replace '\$\{CLAUDE_PLUGIN_ROOT\}', $pluginRoot -replace '/', '\'
+  if (Test-Path $raw) { return $raw }
+  # fallback: same dir as the hooks file
+  $local = Join-Path $hookFileDir (Split-Path -Leaf $raw)
+  if (Test-Path $local) { return $local }
+  return $null
 }
 
 # Classify one hook entry. Returns $null (healthy) or a finding string.
@@ -69,7 +89,23 @@ function Get-FlashRisk($hook) {
     return 'bash-direct'         # direct bash spawn, no window suppression
   }
   if ($cmd -match 'cmd(\.exe)?\s+/\S*\s+.*bash' -and $cmd -match '\s-l\b') {
-    return 'cmd-bash-login'      # cmd wrapper into login bash (superpowers class)
+    return 'cmd-bash-login'      # cmd wrapper into login bash, flag inline
+  }
+  return $null
+}
+
+# The superpowers class hides the -l INSIDE a referenced .cmd file, invisible
+# to hooks.json-only scanning (this was a shipped false negative, caught by
+# re-testing against a faithful fixture). Inspect the wrapper's content.
+function Get-WrapperFlashRisk($hook, [string]$hookFileDir) {
+  $cmd = [string]$hook.command
+  if (-not $cmd -or $cmd -match 'hook-launcher\.exe') { return $null }
+  $wrapper = Resolve-WrapperPath $cmd $hookFileDir
+  if (-not $wrapper) { return $null }
+  $body = ''
+  try { $body = Get-Content -Raw $wrapper -ErrorAction Stop } catch { return $null }
+  if ($body -match 'bash(\.exe)?"?\s+-l\b') {
+    return @{ Risk = 'wrapper-bash-login'; Wrapper = $wrapper }
   }
   return $null
 }
@@ -83,6 +119,10 @@ function Invoke-Scan {
       foreach ($entry in @($evProp.Value)) {
         foreach ($hook in @($entry.hooks)) {
           $risk = Get-FlashRisk $hook
+          if (-not $risk) {
+            $w = Get-WrapperFlashRisk $hook (Split-Path -Parent $f.FullName)
+            if ($w) { $risk = $w.Risk + ' (' + $w.Wrapper + ')' }
+          }
           if ($risk) {
             $findings += [pscustomobject]@{
               File = $f.FullName; Event = $evProp.Name; Risk = $risk
@@ -121,7 +161,24 @@ function Invoke-Fix {
         foreach ($entry in @($evProp.Value)) {
           foreach ($hook in @($entry.hooks)) {
             $risk = Get-FlashRisk $hook
-            if (-not $risk) { continue }
+            if (-not $risk) {
+              # Wrapper class (-l inside a referenced .cmd): the safe fix is
+              # removing the login flag in the wrapper itself - same remedy
+              # the superpowers maintainer shipped. Backup + targeted edit.
+              $w = Get-WrapperFlashRisk $hook (Split-Path -Parent $f.FullName)
+              if ($w) {
+                $body = Get-Content -Raw $w.Wrapper
+                $newBody = $body -replace '(bash(\.exe)?"?)\s+-l\b', '$1'
+                if ($newBody -ne $body) {
+                  if (-not (Test-Path "$($w.Wrapper).prebak")) { Copy-Item $w.Wrapper "$($w.Wrapper).prebak" }
+                  [IO.File]::WriteAllText($w.Wrapper, $newBody)
+                  Write-Host "fixed wrapper: $($w.Wrapper) (removed bash -l login flag)"
+                  Log "removed -l from wrapper $($w.Wrapper)"
+                  $fixed++  # wrapper edit only - hooks.json itself stays untouched
+                }
+              }
+              continue
+            }
             $script = $null
             if ($risk -eq 'shell-bash-key') { $script = [string]$hook.command }
             elseif ($hook.command -match 'bash(\.exe)?"?\s+-l?c\s+"(.+)"\s*$') { $script = $Matches[2] }
