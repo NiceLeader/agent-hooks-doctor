@@ -199,7 +199,13 @@ function Build-Launcher {
 function Invoke-Fix {
   Build-Launcher | Out-Null
   $fixed = 0
+  $dormantSkipped = 0
   foreach ($f in Get-HookFiles) {
+    # Marketplace clones are dormant git checkouts that the runtime restores
+    # to origin/main on session start - patching them is churn that re-dirties
+    # the clone every watch cycle. Their hooks only run once installed into
+    # cache, where the next fix pass wraps them.
+    if (Test-DormantClone $f.FullName) { $dormantSkipped++; continue }
     try {
       $j = Get-Content -Raw $f.FullName | ConvertFrom-Json
       if (-not $j.hooks) { continue }
@@ -230,6 +236,15 @@ function Invoke-Fix {
             if ($risk -eq 'shell-bash-key') { $script = [string]$hook.command }
             elseif ($hook.command -match 'bash(\.exe)?"?\s+-l?c\s+"(.+)"\s*$') { $script = $Matches[2] }
             elseif ($hook.command -match "bash(\.exe)?`"?\s+-l?c\s+'(.+)'\s*$") { $script = $Matches[2] }
+            elseif ($risk -eq 'bash-direct' -or $risk -eq 'bash-login-shell') {
+              # bash [-l] <script-file> [args] - no inline -c payload to lift
+              # out (the official-marketplace plugin shape). Re-run the SAME
+              # command line through the hidden launcher: bash-inside-bash is
+              # semantically identical, and the child inherits the launcher's
+              # windowless console so it cannot flash. Strip the login flag -
+              # it only adds profile-load latency for a hook.
+              $script = ([string]$hook.command) -replace '(bash(\.exe)?"?)\s+-l\b', '$1'
+            }
             if ($null -eq $script) {
               # Unknown shape: report loudly, never guess-patch someone's config.
               Log "UNHANDLED $risk in $($f.FullName) - fix manually or file an issue"
@@ -260,6 +275,9 @@ function Invoke-Fix {
       Log "FIX FAILED on $($f.FullName): $($_.Exception.Message)"
       Write-Warning "fix failed on $($f.FullName): $($_.Exception.Message)"
     }
+  }
+  if ($dormantSkipped) {
+    Write-Host "skipped $dormantSkipped dormant marketplace clone(s) - they are restored to origin on session start; their hooks get wrapped in cache once installed."
   }
   if ($fixed -eq 0) { Write-Host 'nothing to fix - all hook configs are flash-free.' }
   else { Write-Host "`n$fixed hook(s) wrapped. Takes effect on NEW agent sessions (hooks load at session start)." }

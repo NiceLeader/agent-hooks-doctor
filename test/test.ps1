@@ -93,6 +93,30 @@ Ok 'overlapping roots report the file ONCE (dedup)' (([regex]::Matches($out, 'DO
 Ok 'marketplace clone classified as DORMANT' ($out -match 'DORMANT')
 Ok 'dormant-only findings exit 0 (informational)' ($LASTEXITCODE -eq 0)
 
+# --- bash-direct auto-fix (issue #1: official-marketplace plugin shape) ------
+$bdRoot = Join-Path $fixture 'bd\cache\vendor\plugin\1.0.0\hooks'
+New-Item -ItemType Directory -Force -Path $bdRoot | Out-Null
+Set-Content (Join-Path $bdRoot 'hooks.json') '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"bash \"${CLAUDE_PLUGIN_ROOT}/hooks/session_start.sh\"","timeout":10},{"type":"command","command":"bash -l \"${CLAUDE_PLUGIN_ROOT}/hooks/login.sh\"","timeout":10}]}]}}' -Encoding utf8
+$out = & powershell -NoProfile -File $CLI doctor -Root (Join-Path $fixture 'bd') 2>&1 | Out-String
+Ok 'doctor detects bash-direct' ($out -match 'bash-direct')
+& powershell -NoProfile -File $CLI fix -Root (Join-Path $fixture 'bd') 2>&1 | Out-Null
+$j = Get-Content -Raw (Join-Path $bdRoot 'hooks.json') | ConvertFrom-Json
+$hooks = @(@($j.hooks.SessionStart)[0].hooks)
+Ok 'bash-direct wrapped in launcher' ($hooks[0].command -match 'hook-launcher\.exe')
+$dec0 = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(@($hooks[0].args)[1]))
+Ok 'bash-direct payload re-runs the same command line' ($dec0 -eq 'bash "${CLAUDE_PLUGIN_ROOT}/hooks/session_start.sh"')
+$dec1 = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String(@($hooks[1].args)[1]))
+Ok 'login flag stripped from direct-file payload' ($dec1 -eq 'bash "${CLAUDE_PLUGIN_ROOT}/hooks/login.sh"')
+$out = & powershell -NoProfile -File $CLI doctor -Root (Join-Path $fixture 'bd') 2>&1 | Out-String
+Ok 'doctor clean after bash-direct fix' ($out -match 'clean')
+
+# --- fix skips dormant marketplace clones ------------------------------------
+$out = & powershell -NoProfile -File $CLI fix -Root $dupRoot 2>&1 | Out-String
+Ok 'fix reports dormant clones skipped' ($out -match 'dormant marketplace clone')
+Ok 'dormant clone left untouched (no prebak)' (-not (Test-Path (Join-Path $mpDir 'hooks.json.prebak')))
+$j = Get-Content -Raw (Join-Path $mpDir 'hooks.json') | ConvertFrom-Json
+Ok 'dormant clone still carries shell key (unpatched by design)' ($null -ne @($j.hooks.Stop)[0].hooks[0].PSObject.Properties['shell'])
+
 # --- mintty misconfig (git-bash.exe in CLAUDE_CODE_GIT_BASH_PATH) ------------
 $env:CLAUDE_CODE_GIT_BASH_PATH = 'C:\FakeGit\git-bash.exe'
 $out = & powershell -NoProfile -File $CLI doctor -Root (Join-Path $fixture 'empty-root') 2>&1 | Out-String
