@@ -60,6 +60,7 @@ start).
 | `bash -lc "..."` / `bash.exe` direct commands | claude-mem 13.7-13.10 regressions |
 | login-shell `-l` flags in cmd/bash wrappers | superpowers run-hook.cmd class |
 | already-wrapped launcher commands | reported healthy, never re-patched |
+| `CLAUDE_CODE_GIT_BASH_PATH` -> `git-bash.exe` (mintty GUI launcher - windowed by design, unhideable) | reported in claude-code#14828, credit ayer-ribeiro |
 
 Unknown flashing shapes are **logged loudly** (`~/.agent-hooks-doctor/doctor.log`)
 and left untouched - this tool never guess-patches a config it does not

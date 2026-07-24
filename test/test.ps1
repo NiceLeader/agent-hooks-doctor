@@ -81,6 +81,14 @@ Ok 'wrapper hooks.json untouched (no needless rewrite)' `
 $out = & powershell -NoProfile -File $CLI doctor -Root $fixture 2>&1 | Out-String
 Ok 'doctor clean after wrapper fix' ($out -match 'clean')
 
+# --- mintty misconfig (git-bash.exe in CLAUDE_CODE_GIT_BASH_PATH) ------------
+$env:CLAUDE_CODE_GIT_BASH_PATH = 'C:\FakeGit\git-bash.exe'
+$out = & powershell -NoProfile -File $CLI doctor -Root (Join-Path $fixture 'empty-root') 2>&1 | Out-String
+Ok 'doctor flags git-bash.exe (mintty GUI) in env var' ($out -match 'mintty-gui-launcher')
+Ok 'doctor suggests the console binary path' ($out -match 'bin\\bash\.exe')
+$env:CLAUDE_CODE_GIT_BASH_PATH = $null
+Remove-Item Env:\CLAUDE_CODE_GIT_BASH_PATH -ErrorAction SilentlyContinue
+
 # --- settings.json-level hooks are scanned too -------------------------------
 $setRoot = Join-Path $fixture 'homeclaude'
 New-Item -ItemType Directory -Force -Path $setRoot | Out-Null

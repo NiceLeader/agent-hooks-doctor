@@ -110,8 +110,41 @@ function Get-WrapperFlashRisk($hook, [string]$hookFileDir) {
   return $null
 }
 
+# git-bash.exe is the mintty GUI launcher - a WINDOWED app by design, so no
+# windowsHide/CREATE_NO_WINDOW the runtime passes can ever suppress it. If
+# CLAUDE_CODE_GIT_BASH_PATH (env or settings.json) points there instead of
+# the console binary bin\bash.exe, every spawn draws a window. Credit:
+# ayer-ribeiro in anthropics/claude-code#14828.
+function Get-MinttyMisconfigs {
+  $out = @()
+  $suggest = {
+    param($p)
+    $alt = $p -replace 'git-bash\.exe$', 'bin\bash.exe'
+    if (Test-Path $alt) { $alt } else { ($p -replace 'git-bash\.exe$', 'usr\bin\bash.exe') }
+  }
+  $envVal = $env:CLAUDE_CODE_GIT_BASH_PATH
+  if ($envVal -and $envVal -match 'git-bash\.exe$') {
+    $out += [pscustomobject]@{ File = '(environment variable)'; Event = 'CLAUDE_CODE_GIT_BASH_PATH'
+      Risk = 'mintty-gui-launcher'; Command = "points at git-bash.exe -> use: $(& $suggest $envVal)" }
+  }
+  foreach ($s in @((Join-Path $env:USERPROFILE '.claude\settings.json'),
+                   (Join-Path $env:USERPROFILE '.claude\settings.local.json'))) {
+    if (-not (Test-Path $s)) { continue }
+    try {
+      $j = Get-Content -Raw $s | ConvertFrom-Json
+      $v = $j.env.CLAUDE_CODE_GIT_BASH_PATH
+      if ($v -and $v -match 'git-bash\.exe$') {
+        $out += [pscustomobject]@{ File = $s; Event = 'env.CLAUDE_CODE_GIT_BASH_PATH'
+          Risk = 'mintty-gui-launcher'; Command = "points at git-bash.exe -> use: $(& $suggest $v)" }
+      }
+    } catch {}
+  }
+  return $out
+}
+
 function Invoke-Scan {
   $findings = @()
+  $findings += Get-MinttyMisconfigs
   foreach ($f in Get-HookFiles) {
     try { $j = Get-Content -Raw $f.FullName | ConvertFrom-Json } catch { continue }
     if (-not $j.hooks) { continue }
