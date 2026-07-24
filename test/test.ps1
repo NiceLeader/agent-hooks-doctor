@@ -81,6 +81,18 @@ Ok 'wrapper hooks.json untouched (no needless rewrite)' `
 $out = & powershell -NoProfile -File $CLI doctor -Root $fixture 2>&1 | Out-String
 Ok 'doctor clean after wrapper fix' ($out -match 'clean')
 
+# --- dedup + dormant-clone classification ------------------------------------
+$dupRoot = Join-Path $fixture 'dedup'
+$mpDir = Join-Path $dupRoot 'plugins\marketplaces\vendor\plugin\hooks'
+New-Item -ItemType Directory -Force -Path $mpDir | Out-Null
+Set-Content (Join-Path $mpDir 'hooks.json') '{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"x","shell":"bash","timeout":5}]}]}}' -Encoding utf8
+# two OVERLAPPING roots covering the same file (the ~/.claude vs ~/.claude/plugins case)
+$sub = Join-Path $dupRoot 'plugins'
+$out = & powershell -NoProfile -Command "& '$CLI' doctor -Root '$dupRoot','$sub'" 2>&1 | Out-String
+Ok 'overlapping roots report the file ONCE (dedup)' (([regex]::Matches($out, 'DORMANT|FLASH')).Count -eq 1)
+Ok 'marketplace clone classified as DORMANT' ($out -match 'DORMANT')
+Ok 'dormant-only findings exit 0 (informational)' ($LASTEXITCODE -eq 0)
+
 # --- mintty misconfig (git-bash.exe in CLAUDE_CODE_GIT_BASH_PATH) ------------
 $env:CLAUDE_CODE_GIT_BASH_PATH = 'C:\FakeGit\git-bash.exe'
 $out = & powershell -NoProfile -File $CLI doctor -Root (Join-Path $fixture 'empty-root') 2>&1 | Out-String

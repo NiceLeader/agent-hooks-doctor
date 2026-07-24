@@ -49,15 +49,29 @@ function Get-ScanRoots {
 # Find every hooks config under the roots. settings.json carries user-level
 # hooks in the same schema, so it is scanned too (review finding: the scan
 # roots comment promised it, the Include filter silently skipped it).
+# Deduped by full path: overlapping roots (~/.claude contains
+# ~/.claude/plugins/...) used to report every file twice (dogfooding finding).
 function Get-HookFiles {
+  $seen = @{}
   foreach ($r in Get-ScanRoots) {
-    Get-ChildItem $r -Recurse -Include 'hooks.json', 'codex-hooks.json' -File -ErrorAction SilentlyContinue |
-      Where-Object { $_.FullName -notmatch 'node_modules' }
+    $files = @(Get-ChildItem $r -Recurse -Include 'hooks.json', 'codex-hooks.json' -File -ErrorAction SilentlyContinue |
+      Where-Object { $_.FullName -notmatch 'node_modules' })
     foreach ($s in 'settings.json', 'settings.local.json') {
       $p = Join-Path $r $s
-      if (Test-Path $p) { Get-Item $p }
+      if (Test-Path $p) { $files += Get-Item $p }
+    }
+    foreach ($f in $files) {
+      $k = $f.FullName.ToLowerInvariant()
+      if (-not $seen.ContainsKey($k)) { $seen[$k] = $true; $f }
     }
   }
+}
+
+# Marketplace CLONES are dormant git checkouts - their hooks only run if the
+# plugin is actually installed into cache/enabled. Findings there are worth
+# knowing (they activate on install) but must not read as active flashing.
+function Test-DormantClone([string]$path) {
+  return $path -match '[\\/]plugins[\\/]marketplaces[\\/]'
 }
 
 # Resolve a .cmd/.bat wrapper referenced by a hook command to a real path,
@@ -314,18 +328,28 @@ function Invoke-Watch {
 
 switch ($Command) {
   'doctor' {
-    $findings# @(): a single PSCustomObject has NO intrinsic .Count in PS 5.1 (fixed
+    # @(): a single PSCustomObject has NO intrinsic .Count in PS 5.1 (fixed
     # only in PS Core 6.1) - without the array wrapper one finding reads as clean
     $findings = @(Invoke-Scan)
     if (-not $findings.Count) {
       Write-Host 'clean: no console-flashing hook configs found.'
     } else {
-      foreach ($x in $findings) {
+      $active = @($findings | Where-Object { -not (Test-DormantClone $_.File) })
+      $dormant = @($findings | Where-Object { Test-DormantClone $_.File })
+      foreach ($x in $active) {
         Write-Host ("FLASH [{0}] {1} :: {2}" -f $x.Risk, $x.Event, $x.File)
         Write-Host ("      cmd: {0}" -f $x.Command)
       }
-      Write-Host "`n$($findings.Count) flash source(s). Run: hooks-doctor.ps1 fix"
-      exit 1
+      foreach ($x in $dormant) {
+        Write-Host ("DORMANT [{0}] {1} :: {2}" -f $x.Risk, $x.Event, $x.File)
+        Write-Host ("      (marketplace clone - only flashes if this plugin gets installed)")
+      }
+      if ($active.Count) {
+        $tail = if ($dormant.Count) { ' + ' + $dormant.Count + ' dormant in marketplace clones' } else { '' }
+        Write-Host ("`n" + $active.Count + ' active flash source(s)' + $tail + '. Run: hooks-doctor.ps1 fix')
+        exit 1
+      }
+      Write-Host ("`nno ACTIVE flash sources; " + $dormant.Count + ' dormant finding(s) in marketplace clones (informational).')
     }
   }
   'fix'    { Invoke-Fix }
